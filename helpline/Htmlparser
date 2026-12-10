@@ -1,0 +1,303 @@
+"""
+Vérification automatique des fiches HTML générées par chaque poste.
+
+Chaque poste génère deux fichiers :
+    <hostname>_recette.html       (ou .htm)
+    <hostname>_hybridation.html   (ou .htm)
+
+Règles de décision (voir evaluate_poste) :
+
+    1. Fiche recette
+         - nombre de "not found" = 0                      -> OK
+         - entité "tolérante" (ex: CACIB MoWER3) : 1 max  -> OK
+         - sinon                                          -> ERREUR
+    2. Fiche hybridation (lue seulement si la recette est OK)
+         - contient "Azure joint : Yes"                   -> OK
+         - sinon                                          -> pas encore OK (en cours)
+    3. Recette OK + hybridation OK                        -> poste OK (matricé)
+
+    Fonctionnement : toutes les REFRESH_SECONDS (5 min) on charge les MAX_FILES
+    fiches recette et les MAX_FILES fiches hybridation les PLUS RÉCENTES du
+    dossier, puis chaque poste est cherché dans cette liste (par hostname).
+
+    Une fiche est IGNORÉE (le poste reste "en cours") si :
+         - elle n'est pas dans la liste des plus récentes,
+         - elle est plus vieille que MAX_AGE_DAYS jours (date de modification),
+         - elle ne peut pas être ouverte / lue (fichier vide, droits, réseau...).
+
+Ce module est isolé : il ne dépend que de la bibliothèque standard.
+"""
+
+import os
+import re
+import threading
+import time
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# Configuration - à adapter
+# ---------------------------------------------------------------------------
+
+# Dossiers où les postes déposent leurs fiches. Sur Windows, utiliser un
+# chemin UNC brut, par exemple : Path(r"\\serveur\partage\fiches_recette")
+# Si les deux types de fiches sont dans le même dossier, mettre le même chemin.
+BASE_DIR = Path(__file__).parent
+RECETTE_DIR = BASE_DIR / "data" / "fiches"
+HYBRIDATION_DIR = BASE_DIR / "data" / "fiches"
+
+# Extensions essayées dans l'ordre (le nom du fichier est <hostname>_recette<ext>)
+EXTENSIONS = (".html", ".htm")
+SUFFIX_RECETTE = "_recette"
+SUFFIX_HYBRIDATION = "_hybridation"
+
+# Toutes les 5 min : on recharge les 500 fiches les plus récentes de chaque type
+REFRESH_SECONDS = 300
+MAX_FILES = 500
+
+# Une fiche plus ancienne que ça (date de modification du fichier) est ignorée
+MAX_AGE_DAYS = 4
+
+# Texte recherché dans la fiche recette (insensible à la casse / aux espaces)
+NOT_FOUND_PATTERN = re.compile(r"not\s+found", re.IGNORECASE)
+
+# Texte attendu dans la fiche hybridation
+AZURE_JOINT_YES_PATTERN = re.compile(r"azure\s*joint\s*:?\s*yes\b", re.IGNORECASE)
+
+# Nombre de "not found" accepté dans la fiche recette
+DEFAULT_NOT_FOUND_TOLERANCE = 0
+# Entités à tolérance 1 : tous les mots-clés doivent apparaître dans le nom
+# de l'entité (insensible à la casse). "mowe" couvre "MoWER3".
+TOLERANT_ENTITES: List[Tuple[Tuple[str, ...], int]] = [
+    (("cacib", "mowe"), 1),
+]
+
+def hostname_from_asset_tag(asset_tag: str) -> str:
+    """Hostname du poste à partir de l'AssetTag du fichier Excel.
+
+    Par défaut le hostname est l'AssetTag lui-même (ex: GIP0353945).
+    Adapter ici si le hostname a un préfixe / suffixe.
+    """
+    return asset_tag.strip()
+
+
+# ---------------------------------------------------------------------------
+# Lecture d'une fiche
+# ---------------------------------------------------------------------------
+
+class _TextExtractor(HTMLParser):
+    """Extrait le texte visible d'un HTML (ignore <script> et <style>)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: List[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self._skip += 1
+        else:
+            self.parts.append(" ")  # une balise = séparateur (<td>Azure joint</td><td>Yes</td>)
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self._skip = max(0, self._skip - 1)
+        else:
+            self.parts.append(" ")
+
+    def handle_data(self, data):
+        if not self._skip:
+            self.parts.append(data)
+
+
+def _decode(raw: bytes) -> str:
+    """Décode un fichier HTML en gérant les encodages fréquents sous Windows."""
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16")  # PowerShell "Out-File" par défaut
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
+def _read_text(path: Path) -> str:
+    """Retourne le texte visible de la fiche. Lève OSError / ValueError si illisible."""
+    raw = path.read_bytes()
+    if not raw.strip():
+        raise ValueError("fichier vide")
+    parser = _TextExtractor()
+    parser.feed(_decode(raw))
+    parser.close()
+    text = " ".join("".join(parser.parts).split())
+    if not text:
+        raise ValueError("aucun texte dans la fiche")
+    return text
+
+
+# Cache d'analyse : (chemin, mtime, taille) -> résultat. Une fiche inchangée
+# n'est pas relue à chaque rechargement.
+_PARSE_CACHE: Dict[Tuple[str, float, int], Dict[str, Any]] = {}
+
+
+def _parse_fiche(path: str, mtime: float, size: int) -> Dict[str, Any]:
+    key = (path, mtime, size)
+    hit = _PARSE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        text = _read_text(Path(path))
+        info = {
+            "lisible": True,
+            "not_found": len(NOT_FOUND_PATTERN.findall(text)),
+            "azure_yes": bool(AZURE_JOINT_YES_PATTERN.search(text)),
+        }
+    except (OSError, ValueError, UnicodeError):
+        info = {"lisible": False, "not_found": None, "azure_yes": False}
+    _PARSE_CACHE[key] = info
+    return info
+
+
+def _load_recent(folder: Path, suffix: str) -> Dict[str, Dict[str, Any]]:
+    """Charge les MAX_FILES fiches les plus récentes d'un type.
+
+    Retourne {hostname_en_minuscules: {"mtime": ..., "lisible": ..., "not_found": ..., "azure_yes": ...}}
+    """
+    entries: List[Tuple[float, int, str, str]] = []
+    try:
+        with os.scandir(folder) as it:
+            for e in it:
+                low = e.name.lower()
+                for ext in EXTENSIONS:
+                    end = suffix + ext
+                    if low.endswith(end):
+                        try:
+                            st = e.stat()
+                        except OSError:
+                            break
+                        entries.append((st.st_mtime, st.st_size, e.path, e.name[:len(e.name) - len(end)]))
+                        break
+    except OSError:
+        return {}  # dossier inaccessible : aucune fiche -> postes "en cours"
+
+    entries.sort(reverse=True)  # les plus récentes d'abord
+    result: Dict[str, Dict[str, Any]] = {}
+    for mtime, size, path, hostname in entries[:MAX_FILES]:
+        key = hostname.lower()
+        if key in result:  # déjà une fiche plus récente pour ce poste
+            continue
+        info = dict(_parse_fiche(path, mtime, size))
+        info["mtime"] = mtime
+        result[key] = info
+    return result
+
+
+_INDEX: Dict[str, Any] = {"time": 0.0, "recette": {}, "hybridation": {}}
+_INDEX_LOCK = threading.Lock()
+
+
+def refresh_index(force: bool = False) -> None:
+    """Recharge les deux listes de fiches si elles datent de plus de REFRESH_SECONDS."""
+    if not force and time.time() - _INDEX["time"] < REFRESH_SECONDS:
+        return
+    with _INDEX_LOCK:
+        if not force and time.time() - _INDEX["time"] < REFRESH_SECONDS:
+            return  # un autre thread vient de le faire
+        recette = _load_recent(RECETTE_DIR, SUFFIX_RECETTE)
+        hybridation = _load_recent(HYBRIDATION_DIR, SUFFIX_HYBRIDATION)
+        _INDEX["recette"], _INDEX["hybridation"], _INDEX["time"] = recette, hybridation, time.time()
+        if len(_PARSE_CACHE) > 3000:
+            _PARSE_CACHE.clear()
+
+
+def _get_fiche(kind: str, hostname: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Cherche la fiche d'un poste dans la liste chargée.
+
+    Retourne (etat, info) avec etat : "ok" | "absente" | "perimee" | "illisible"
+    """
+    info = _INDEX[kind].get(hostname.lower())
+    if info is None:
+        return "absente", None
+    if (time.time() - info["mtime"]) / 86400 > MAX_AGE_DAYS:
+        return "perimee", None
+    if not info["lisible"]:
+        return "illisible", None
+    return "ok", info
+
+
+# ---------------------------------------------------------------------------
+# Décision
+# ---------------------------------------------------------------------------
+
+def not_found_tolerance(entite: Optional[str]) -> int:
+    name = (entite or "").lower()
+    for keywords, tolerance in TOLERANT_ENTITES:
+        if all(k in name for k in keywords):
+            return tolerance
+    return DEFAULT_NOT_FOUND_TOLERANCE
+
+
+_ETAT_LABELS = {
+    "absente": "fiche absente de la liste récente",
+    "perimee": f"fiche de plus de {MAX_AGE_DAYS} jours",
+    "illisible": "fiche illisible",
+}
+
+
+def evaluate_poste(asset_tag: str, entite: Optional[str]) -> Dict[str, Any]:
+    """Évalue un poste à partir de ses deux fiches.
+
+    Retourne un dict :
+        verdict      "ok" | "erreur" | "en_cours"
+        recette      "ok" | "erreur" | "absente" | "perimee" | "illisible"
+        hybridation  "ok" | "non_ok" | "absente" | "perimee" | "illisible" | "non_lue"
+        raison       phrase lisible pour l'affichage
+        not_found    nombre de "not found" (ou None)
+    """
+    hostname = hostname_from_asset_tag(asset_tag)
+    result: Dict[str, Any] = {
+        "verdict": "en_cours", "recette": None, "hybridation": "non_lue",
+        "raison": "", "not_found": None, "hostname": hostname,
+    }
+
+    # --- 1. Fiche recette ---
+    etat, fiche = _get_fiche("recette", hostname)
+    if etat != "ok":
+        result["recette"] = etat
+        result["raison"] = f"Recette : {_ETAT_LABELS[etat]}"
+        return result
+
+    nb = fiche["not_found"]
+    tolerance = not_found_tolerance(entite)
+    result["not_found"] = nb
+    if nb > tolerance:
+        result["verdict"] = "erreur"
+        result["recette"] = "erreur"
+        extra = f" (tolérance {tolerance})" if tolerance else ""
+        result["raison"] = f"Recette : {nb} « not found »{extra}"
+        return result
+    result["recette"] = "ok"
+
+    # --- 2. Fiche hybridation ---
+    etat, fiche = _get_fiche("hybridation", hostname)
+    if etat != "ok":
+        result["hybridation"] = etat
+        result["raison"] = f"Recette OK — Hybridation : {_ETAT_LABELS[etat]}"
+        return result
+
+    if fiche["azure_yes"]:
+        result["hybridation"] = "ok"
+        result["verdict"] = "ok"
+        result["raison"] = "Recette OK — Hybridation OK (Azure joint : Yes)"
+    else:
+        result["hybridation"] = "non_ok"
+        result["raison"] = "Recette OK — Hybridation : Azure joint ≠ Yes"
+    return result
+
+
+def evaluate_poste_cached(asset_tag: str, entite: Optional[str]) -> Dict[str, Any]:
+    """Point d'entrée utilisé par excel_reader : recharge la liste si besoin (5 min)."""
+    refresh_index()
+    return evaluate_poste(asset_tag, entite)
