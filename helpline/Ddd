@@ -1,0 +1,1 @@
+=SI(ESTNUM(CHERCHE("red";[@Entité]));"PDTA";SI(OU(ET(S8137="True";T8137=VRAI);ET(ESTNUM(CHERCHE("CACIB";[@Entité]));S8137="False";T8137=VRAI));"Poste OK";SI(S8137="False";"Poste en Erreur";"Poste en Cours")))
